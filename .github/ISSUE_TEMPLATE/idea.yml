@@ -1,1 +1,10 @@
-blank_issues_enabled: false
+name: Idea
+description: Suggest a change or feature
+labels: [enhancement]
+body:
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would you like to do, and what gets in the way now?
+    validations:
+      required: true
