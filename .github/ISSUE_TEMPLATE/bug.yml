@@ -1,0 +1,43 @@
+name: Bug report
+description: Something doesn't work
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: "**This is public.** Remove your name, folder paths and window titles from logs and screenshots. Report security problems privately instead (see SECURITY.md)."
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What you did, what you expected, and what you got. Include any error message.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Thresher version
+      description: In Settings → About. Say "script only" if you don't use the app.
+    validations:
+      required: true
+  - type: input
+    id: script
+    attributes:
+      label: OBS script version
+      description: In Settings → OBS script
+  - type: input
+    id: system
+    attributes:
+      label: Windows version, OBS version and graphics card
+  - type: textarea
+    id: log
+    attributes:
+      label: Log lines
+      description: For recording problems, the lines mentioning Thresher from OBS's log (Help → Log Files). Remove personal details first.
+      render: text
+  - type: checkboxes
+    id: checked
+    attributes:
+      label: Before you send it
+      options:
+        - label: I removed personal details from this report
+          required: true
