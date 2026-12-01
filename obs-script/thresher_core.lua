@@ -1,0 +1,437 @@
+-- Copyright (c) 2026 MadaHaz. MIT License, see the LICENSE file.
+-- Thresher core logic: naming and the auto-record state machine.
+-- Pure Lua 5.1 with no obslua dependency, so it can be tested outside OBS.
+
+local M = {}
+
+M.DATE_FORMAT = "%CCYY-%MM-%DD %hh-%mm-%ss"
+M.DESKTOP_NAME = "Desktop"
+
+M.DEFAULT_IGNORE = {
+	"chrome.exe", "msedge.exe", "firefox.exe",
+	"vlc.exe", "mpc-hc64.exe", "mpv.exe",
+	"explorer.exe", "steamwebhelper.exe", "Discord.exe", "obs64.exe",
+}
+
+---------------------------------------------------------------------------
+-- Naming
+---------------------------------------------------------------------------
+
+local function trim(s)
+	return (s:gsub("^%s+", ""):gsub("%s+$", ""))
+end
+M.trim = trim
+
+-- "C:\Games\Overwatch.exe" -> "Overwatch.exe"
+function M.basename(path)
+	if not path then return "" end
+	return path:match("([^/\\]+)$") or path
+end
+
+-- "Overwatch.exe" -> "Overwatch"
+function M.exe_to_name(exe)
+	local base = M.basename(exe)
+	return (base:gsub("%.[eE][xX][eE]$", ""))
+end
+
+-- Parses "exe=Name" lines (blank lines and lines starting with # are skipped).
+-- Keys are lower-cased so lookups are case-insensitive.
+function M.parse_mapping(text)
+	local map = {}
+	for line in (text or ""):gmatch("[^\r\n]+") do
+		line = trim(line)
+		if line ~= "" and line:sub(1, 1) ~= "#" then
+			local k, v = line:match("^(.-)%s*=%s*(.+)$")
+			if k and k ~= "" then
+				map[k:lower()] = trim(v)
+			end
+		end
+	end
+	return map
+end
+
+-- Parses a list separated by newlines or commas into a lower-cased set.
+function M.parse_list(text)
+	local set = {}
+	for item in (text or ""):gmatch("[^\r\n,]+") do
+		item = trim(item)
+		if item ~= "" then set[item:lower()] = true end
+	end
+	return set
+end
+
+function M.is_ignored(exe, ignore_set)
+	if not exe or exe == "" then return false end
+	return ignore_set[M.basename(exe):lower()] == true
+end
+
+local RESERVED = {
+	CON = true, PRN = true, AUX = true, NUL = true,
+	COM1 = true, COM2 = true, COM3 = true, COM4 = true, COM5 = true,
+	COM6 = true, COM7 = true, COM8 = true, COM9 = true,
+	LPT1 = true, LPT2 = true, LPT3 = true, LPT4 = true, LPT5 = true,
+	LPT6 = true, LPT7 = true, LPT8 = true, LPT9 = true,
+}
+
+-- Makes a name safe for a Windows filename and for OBS's filename formatting.
+-- '%' is removed because OBS treats it as a format specifier.
+function M.sanitize_filename(name)
+	name = (name or ""):gsub('[<>:"/\\|%?%*%%]', ""):gsub("%c", "")
+	name = trim(name:gsub("%s+", " "))
+	name = name:gsub("[%. ]+$", "")
+	if RESERVED[name:upper()] then name = name .. "_" end
+	if name == "" then name = "Unknown" end
+	return name
+end
+
+-- Executable -> display name, applying the user's mapping table first.
+function M.game_name(exe, mapping)
+	local base = M.basename(exe)
+	local mapped = mapping and mapping[base:lower()]
+	return M.sanitize_filename(mapped or M.exe_to_name(base))
+end
+
+-- The OBS FilenameFormatting value for a recording of `name`.
+function M.filename_format(name, subfolders)
+	if subfolders then
+		return name .. "/" .. name .. " " .. M.DATE_FORMAT
+	end
+	return name .. " " .. M.DATE_FORMAT
+end
+
+-- "F:/Recordings/OBS/Game/Game 2026-10-08 20-15-03.mp4" -> "...20-15-03.json"
+function M.sidecar_path(video_path)
+	if not video_path or video_path == "" then return nil end
+	local stem = video_path:match("^(.*)%.[^./\\]+$") or video_path
+	return stem .. ".json"
+end
+
+-- Parses a Window Capture "window" setting. OBS stores it as
+-- "title:class:exe" with '#' escaped as "#22" and ':' as "#3A".
+-- Returns { title, class, exe } or nil when there is no executable.
+function M.parse_window_string(s)
+	if not s or s == "" then return nil end
+	local parts = {}
+	for p in (s .. ":"):gmatch("([^:]*):") do
+		parts[#parts + 1] = (p:gsub("#3A", ":"):gsub("#22", "#"))
+	end
+	local exe = parts[3]
+	if not exe or exe == "" then return nil end
+	return { title = parts[1] or "", class = parts[2] or "", exe = exe }
+end
+
+---------------------------------------------------------------------------
+-- Detection tracker
+--
+-- Merges what the capture sources report into one "the game that's
+-- running". Game Capture wins when it has hooked something; otherwise the
+-- Window Capture that found its window first. Ignored executables are
+-- skipped, so a fullscreen browser hooked by Game Capture doesn't hide a
+-- game that a Window Capture source can see.
+---------------------------------------------------------------------------
+
+local Tracker = {}
+Tracker.__index = Tracker
+
+function M.new_tracker()
+	local t = setmetatable({}, Tracker)
+	t.game = nil      -- { exe, title, key } from Game Capture's hooked signal
+	t.windows = {}    -- key -> { exe, title, key, seq } for Window Capture sources
+	t.seq = 0
+	t.applied = nil   -- lower-cased exe last reported by poll(), or nil
+	return t
+end
+
+-- Game Capture hooked (exe ~= nil) or unhooked (exe == nil).
+function Tracker:set_game(exe, title, key)
+	if exe then
+		self.game = { exe = M.basename(exe), title = title or "", key = key or "Game Capture" }
+	else
+		self.game = nil
+	end
+end
+
+-- seen: list of { key, exe, title } for Window Capture sources that currently
+-- show their window. Sources missing from the list are dropped.
+function Tracker:set_windows(seen)
+	local nextw = {}
+	for _, w in ipairs(seen) do
+		local exe = M.basename(w.exe)
+		local old = self.windows[w.key]
+		if old and old.exe:lower() == exe:lower() then
+			old.title = w.title or ""
+			nextw[w.key] = old
+		else
+			self.seq = self.seq + 1
+			nextw[w.key] = { exe = exe, title = w.title or "", key = w.key, seq = self.seq }
+		end
+	end
+	self.windows = nextw
+end
+
+-- The entry that should drive recording, and "game" or "window".
+function Tracker:effective(ignore)
+	ignore = ignore or {}
+	if self.game and not M.is_ignored(self.game.exe, ignore) then
+		return self.game, "game"
+	end
+	local best = nil
+	for _, w in pairs(self.windows) do
+		if not M.is_ignored(w.exe, ignore) and (not best or w.seq < best.seq) then
+			best = w
+		end
+	end
+	if best then return best, "window" end
+	return nil, nil
+end
+
+-- Returns entry, via, changed. changed is true when the effective executable
+-- differs from the last poll (including going to or from nothing); the glue
+-- then calls on_hook or on_unhook. Switching sources for the same game is
+-- not a change.
+function Tracker:poll(ignore)
+	local e, via = self:effective(ignore)
+	local key = e and e.exe:lower() or nil
+	local changed = key ~= self.applied
+	self.applied = key
+	return e, via, changed
+end
+
+-- Forgets the last poll so the next one reports a change if anything is
+-- detected (used when settings change).
+function Tracker:reset_applied()
+	self.applied = nil
+end
+
+---------------------------------------------------------------------------
+-- Time and JSON
+---------------------------------------------------------------------------
+
+-- ISO 8601 local time with UTC offset, e.g. 2026-10-08T20:15:03+01:00.
+function M.iso_local(t)
+	-- Read the UTC fields back as local time (same DST flag); the gap is the offset.
+	local ut = os.date("!*t", t)
+	ut.isdst = os.date("*t", t).isdst
+	local offset = math.floor(os.difftime(t, os.time(ut)) / 60 + 0.5) * 60
+	local sign = offset < 0 and "-" or "+"
+	offset = math.abs(offset)
+	return os.date("%Y-%m-%dT%H:%M:%S", t)
+		.. string.format("%s%02d:%02d", sign, math.floor(offset / 3600), math.floor(offset % 3600 / 60))
+end
+
+local function json_string(s)
+	return '"' .. s:gsub('[%c"\\]', function(c)
+		local esc = { ['"'] = '\\"', ["\\"] = "\\\\", ["\n"] = "\\n", ["\r"] = "\\r", ["\t"] = "\\t" }
+		return esc[c] or string.format("\\u%04x", c:byte())
+	end) .. '"'
+end
+
+-- Encodes a flat table with an explicit key order (pretty-printed).
+function M.json_encode(obj, keys)
+	local parts = {}
+	for _, k in ipairs(keys) do
+		local v = obj[k]
+		local enc
+		if v == nil then
+			enc = "null"
+		elseif type(v) == "boolean" then
+			enc = tostring(v)
+		elseif type(v) == "number" then
+			enc = tostring(v)
+		else
+			enc = json_string(tostring(v))
+		end
+		parts[#parts + 1] = "  " .. json_string(k) .. ": " .. enc
+	end
+	return "{\n" .. table.concat(parts, ",\n") .. "\n}\n"
+end
+
+M.SIDECAR_KEYS = { "game", "executable", "window_title", "start", "end", "manual", "obs_version", "thresher_version" }
+
+---------------------------------------------------------------------------
+-- State machine
+--
+-- Inputs are events; outputs are lists of actions for the OBS glue to run:
+--   { type = "start" }                     call obs_frontend_recording_start()
+--   { type = "stop" }                      call obs_frontend_recording_stop()
+--   { type = "sidecar", data = {...} }     write the JSON next to the video
+--
+-- Recordings the script starts are "auto": they stop after the game unhooks
+-- (plus a grace period) and are split when a different game hooks.
+-- Recordings the user starts by hand are "manual" and never touched.
+---------------------------------------------------------------------------
+
+local Machine = {}
+Machine.__index = Machine
+
+-- opts: grace (seconds), enabled (bool), ignore (set), mapping (table)
+function M.new_machine(opts)
+	local m = setmetatable({}, Machine)
+	m.grace = opts.grace or 10
+	m.enabled = opts.enabled ~= false
+	m.ignore = opts.ignore or {}
+	m.mapping = opts.mapping or {}
+	m.hooked = nil         -- { exe, title, game } of the currently hooked game
+	m.recording = false    -- an OBS recording is active (or starting)
+	m.current = nil        -- info for the active recording
+	m.stop_deadline = nil  -- time at which an auto recording stops
+	m.auto_requested = nil -- time we called start; cleared by STARTING
+	m.start_after_stop = false -- start a new auto recording once the stop lands
+	m.stopping = false
+	return m
+end
+
+function Machine:configure(opts)
+	if opts.grace then self.grace = opts.grace end
+	if opts.enabled ~= nil then self.enabled = opts.enabled end
+	if opts.ignore then self.ignore = opts.ignore end
+	if opts.mapping then self.mapping = opts.mapping end
+	if self.hooked then
+		self.hooked.game = M.game_name(self.hooked.exe, self.mapping)
+	end
+end
+
+-- If OBS refuses to start (bad path, low disk), STARTING never fires; give up
+-- waiting after this many seconds so later hooks can try again.
+M.START_TIMEOUT = 15
+
+local function request_start(self, actions, now)
+	self.auto_requested = now
+	actions[#actions + 1] = { type = "start" }
+end
+
+local function request_stop(self, actions)
+	self.stop_deadline = nil
+	if not self.stopping then
+		self.stopping = true
+		actions[#actions + 1] = { type = "stop" }
+	end
+end
+
+-- A game capture source hooked a window.
+function Machine:on_hook(exe, title, now)
+	local actions = {}
+	if M.is_ignored(exe, self.ignore) then
+		return actions, "ignored"
+	end
+	local game = M.game_name(exe, self.mapping)
+	self.hooked = { exe = M.basename(exe), title = title or "", game = game }
+	if not self.enabled then
+		return actions, "disabled"
+	end
+
+	if not self.recording then
+		if not self.auto_requested then request_start(self, actions, now) end
+		return actions, "start"
+	end
+
+	if not self.current or self.current.manual then
+		return actions, "manual-recording"
+	end
+
+	if self.stopping then
+		-- Already stopping (game switch or grace expired): record again afterwards.
+		self.start_after_stop = true
+		return actions, "restart-after-stop"
+	end
+
+	if self.current.game == game then
+		self.stop_deadline = nil
+		return actions, "rehook"
+	end
+
+	-- A different game: split the recording.
+	self.start_after_stop = true
+	request_stop(self, actions)
+	return actions, "switch"
+end
+
+-- The game capture source unhooked.
+function Machine:on_unhook(now)
+	self.hooked = nil
+	self.start_after_stop = false
+	if self.recording and self.current and not self.current.manual and not self.stopping then
+		self.stop_deadline = now + self.grace
+		return {}, "grace"
+	end
+	return {}, "idle"
+end
+
+-- Called periodically.
+function Machine:on_tick(now)
+	local actions = {}
+	if self.stop_deadline and now >= self.stop_deadline then
+		request_stop(self, actions)
+	end
+	if self.auto_requested and not self.recording and now - self.auto_requested >= M.START_TIMEOUT then
+		self.auto_requested = nil
+	end
+	return actions
+end
+
+-- OBS is about to start recording (auto or manual). Returns the info used to
+-- name the file; the glue sets FilenameFormatting from info.game.
+function Machine:on_recording_starting(now)
+	local manual = self.auto_requested == nil
+	self.auto_requested = nil
+	self.recording = true
+	self.stopping = false
+	self.stop_deadline = nil
+	local h = self.hooked
+	self.current = {
+		game = h and h.game or M.DESKTOP_NAME,
+		exe = h and h.exe or "",
+		title = h and h.title or "",
+		manual = manual,
+		start = now,
+	}
+	return self.current
+end
+
+-- OBS started recording without a STARTING event we saw (e.g. script
+-- loaded mid-recording). Treat it as manual.
+function Machine:adopt_recording(now)
+	self.recording = true
+	self.current = { game = M.DESKTOP_NAME, exe = "", title = "", manual = true, start = now, adopted = true }
+end
+
+-- OBS failed to start or the user stopped it, or a stop we asked for landed.
+function Machine:on_recording_stopped(now, obs_version)
+	local actions = {}
+	local cur = self.current
+	self.recording = false
+	self.stopping = false
+	self.stop_deadline = nil
+	self.current = nil
+	self.auto_requested = nil
+
+	if cur and not cur.adopted then
+		actions[#actions + 1] = {
+			type = "sidecar",
+			data = {
+				game = cur.game,
+				executable = cur.exe,
+				window_title = cur.title,
+				start = M.iso_local(cur.start),
+				["end"] = M.iso_local(now),
+				manual = cur.manual,
+				obs_version = obs_version,
+			},
+		}
+	end
+
+	if self.start_after_stop and self.hooked and self.enabled then
+		request_start(self, actions, now)
+	end
+	self.start_after_stop = false
+	return actions
+end
+
+-- The user (or another plugin) asked for the stop: remember it so we don't
+-- issue a second stop.
+function Machine:on_recording_stopping()
+	self.stopping = true
+	self.stop_deadline = nil
+end
+
+return M
