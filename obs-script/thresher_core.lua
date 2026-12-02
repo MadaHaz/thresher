@@ -156,6 +156,12 @@ function M.parse_window_string(s)
 	return { title = parts[1] or "", class = parts[2] or "", exe = exe }
 end
 
+-- The inverse of parse_window_string: builds a Window Capture "window" setting.
+function M.encode_window_string(title, class, exe)
+	local function esc(s) return ((s or ""):gsub("#", "#22"):gsub(":", "#3A")) end
+	return esc(title) .. ":" .. esc(class) .. ":" .. esc(exe)
+end
+
 ---------------------------------------------------------------------------
 -- Detection tracker
 --
@@ -291,13 +297,166 @@ local function json_list(items)
 end
 
 -- The status file the script leaves for Thresher, so it can show the
--- entries that are only in the OBS script's settings.
-function M.status_json(version, ignored)
+-- entries that are only in the OBS script's settings, and a game that
+-- auto-detect couldn't capture. capture is nil or { state, game, executable }.
+function M.status_json(version, ignored, capture)
+	local cap = "null"
+	if capture then
+		cap = "{ "
+			.. '"state": ' .. json_string(capture.state) .. ", "
+			.. '"game": ' .. json_string(capture.game) .. ", "
+			.. '"executable": ' .. json_string(capture.executable) .. " }"
+	end
 	return "{\n"
 		.. '  "version": ' .. json_string(version) .. ",\n"
 		.. '  "ignored": ' .. json_list(ignored) .. ",\n"
-		.. '  "always_ignored": ' .. json_list(M.ALWAYS_IGNORE) .. "\n"
+		.. '  "always_ignored": ' .. json_list(M.ALWAYS_IGNORE) .. ",\n"
+		.. '  "capture": ' .. cap .. "\n"
 		.. "}\n"
+end
+
+---------------------------------------------------------------------------
+-- Auto-detect: games Game Capture can't hook
+--
+-- OBS has no "hook failed" signal. Instead, a fullscreen foreground window
+-- that nothing has detected for HOOK_WAIT seconds is handed to a Window
+-- Capture source of the script's own. If that has no picture after
+-- WINDOW_PICTURE_WAIT seconds, the user is told once for that game session
+-- (one run of the game's process).
+--
+-- step() takes what the glue sees each second:
+--   fg        the foreground window, or nil:
+--             { pid, exe, title, class, fullscreen }
+--   detected  a capture source already detects a game (tracker:effective)
+--   picture   the script's Window Capture source has a picture
+--   alive     the process it was pointed at is still running
+--   target    executable the source points at now ("" for none)
+-- and returns actions:
+--   { type = "point", exe, title, class }   aim the source at this window
+--   { type = "clear" }                      aim the source at nothing
+--   { type = "failed", game, exe }          tell the user it can't be captured
+---------------------------------------------------------------------------
+
+M.HOOK_WAIT = 15
+M.WINDOW_PICTURE_WAIT = 5
+
+-- Apps OBS's Game Capture refuses to hook in "any fullscreen application"
+-- mode (the list in OBS's win-capture plugin), and OBS itself. Auto-detect
+-- skips them too: they are Windows, launchers and browsers, not games.
+M.OBS_REFUSED = {
+	"explorer.exe", "steam.exe", "battle.net.exe", "galaxyclient.exe", "skype.exe",
+	"uplay.exe", "origin.exe", "devenv.exe", "taskmgr.exe", "chrome.exe", "discord.exe",
+	"firefox.exe", "systemsettings.exe", "applicationframehost.exe", "shellexperiencehost.exe",
+	"winstore.app.exe", "searchui.exe", "lockapp.exe",
+	"windowsinternal.composableshell.experiences.textinput.inputapp.exe",
+	"obs64.exe", "obs32.exe",
+}
+
+-- Window classes of the desktop and taskbar, which can cover a monitor.
+M.SHELL_CLASSES = { Progman = true, WorkerW = true, Shell_TrayWnd = true, Shell_SecondaryTrayWnd = true }
+
+local REFUSED = {}
+for _, exe in ipairs(M.OBS_REFUSED) do REFUSED[exe] = true end
+
+-- Whether a window fills its monitor, to within FULLSCREEN_SLACK pixels on
+-- each edge like OBS's Game Capture. rect and monitor are
+-- { left, top, right, bottom }. A maximized window with a title bar covers
+-- the monitor when the taskbar hides itself, but isn't fullscreen.
+M.FULLSCREEN_SLACK = 2
+
+function M.is_fullscreen(rect, monitor, minimized, maximized, caption)
+	if minimized or not rect or not monitor then return false end
+	if monitor.right <= monitor.left or monitor.bottom <= monitor.top then return false end
+	if maximized and caption then return false end
+	local k = M.FULLSCREEN_SLACK
+	return rect.left <= monitor.left + k and rect.top <= monitor.top + k
+		and rect.right >= monitor.right - k and rect.bottom >= monitor.bottom - k
+end
+
+-- Whether auto-detect may consider this window at all.
+function M.autodetect_candidate(fg, ignore)
+	if not fg or not fg.fullscreen or not fg.exe or fg.exe == "" then return false end
+	if M.SHELL_CLASSES[fg.class or ""] then return false end
+	local base = M.basename(fg.exe):lower()
+	return not REFUSED[base] and not M.is_ignored(base, ignore or {})
+end
+
+local Detect = {}
+Detect.__index = Detect
+
+function M.new_autodetect()
+	local d = setmetatable({}, Detect)
+	d.candidate = nil -- { pid, exe, title, class, since } waiting out HOOK_WAIT
+	d.pointed = nil   -- { pid, exe, game, at, state, notified } the source's game session
+	return d
+end
+
+local function same_exe(a, b)
+	return a and b and M.basename(a):lower() == M.basename(b):lower()
+end
+
+function Detect:step(input, now, ignore, mapping)
+	local actions = {}
+	ignore = ignore or {}
+	local p = self.pointed
+
+	-- Never leave the source on an app that is now ignored.
+	if input.target and input.target ~= "" and M.is_ignored(input.target, ignore) then
+		actions[#actions + 1] = { type = "clear" }
+		if p and same_exe(p.exe, input.target) then self.pointed, p = nil, nil end
+	end
+
+	-- The game session ended. The source keeps the window, so the next run
+	-- of the same game is captured straight away.
+	if p and not input.alive then self.pointed, p = nil, nil end
+
+	if p then
+		-- A late Game Capture hook counts as captured too.
+		if input.picture or input.detected then
+			p.state = "capturing"
+		elseif p.state == "waiting" and now - p.at >= M.WINDOW_PICTURE_WAIT then
+			p.state = "failed"
+			if not p.notified then
+				p.notified = true
+				actions[#actions + 1] = { type = "failed", game = p.game, exe = p.exe }
+			end
+		end
+	end
+
+	local fg = input.fg
+	local eligible = not input.detected and M.autodetect_candidate(fg, ignore)
+		and not (p and same_exe(p.exe, fg.exe))
+	if not eligible then
+		self.candidate = nil
+		return actions
+	end
+	local c = self.candidate
+	if not c or c.pid ~= fg.pid or not same_exe(c.exe, fg.exe) then
+		self.candidate = { pid = fg.pid, exe = fg.exe, since = now }
+		return actions
+	end
+	if now - c.since < M.HOOK_WAIT then return actions end
+
+	self.candidate = nil
+	local exe = M.basename(fg.exe)
+	self.pointed = {
+		pid = fg.pid, exe = exe, game = M.game_name(exe, mapping), at = now, state = "waiting",
+	}
+	actions[#actions + 1] = { type = "point", exe = exe, title = fg.title or "", class = fg.class or "" }
+	return actions
+end
+
+-- What the status file reports: nil, or { state, game, executable } where
+-- state is "waiting", "capturing" or "failed".
+function Detect:status()
+	local p = self.pointed
+	if not p then return nil end
+	return { state = p.state, game = p.game, executable = p.exe }
+end
+
+-- The process the source was pointed at, so the glue can check it's alive.
+function Detect:pointed_pid()
+	return self.pointed and self.pointed.pid
 end
 
 ---------------------------------------------------------------------------
@@ -378,7 +537,8 @@ M.MIN_PICTURE_WAIT = 5
 -- A manual recording with no picture for this long gets one warning.
 M.MANUAL_WARN_AFTER = 30
 
-local TRIGGERS = { game = "game_capture", window = "window_capture" }
+-- via -> sidecar trigger. "auto" is the Window Capture source auto-detect aims.
+local TRIGGERS = { game = "game_capture", window = "window_capture", auto = "auto_window_capture" }
 
 local function request_start(self, actions, now)
 	self.auto_requested = now
@@ -386,8 +546,8 @@ local function request_start(self, actions, now)
 	actions[#actions + 1] = { type = "start" }
 end
 
--- A capture source found a game. via is "game" (Game Capture, the default)
--- or "window" (Window Capture).
+-- A capture source found a game. via is "game" (Game Capture, the default),
+-- "window" (Window Capture) or "auto" (auto-detect's Window Capture).
 function Machine:on_hook(exe, title, now, via)
 	local actions = {}
 	if M.is_ignored(exe, self.ignore) then

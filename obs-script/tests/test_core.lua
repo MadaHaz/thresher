@@ -465,8 +465,176 @@ end)
 test("status file lists the OBS script's own ignore entries", function()
 	local text = core.status_json("0.4.0", { "Discord.exe", 'odd"name.exe' })
 	eq(text, '{\n  "version": "0.4.0",\n  "ignored": ["Discord.exe", "odd\\"name.exe"],\n'
-		.. '  "always_ignored": ["LockApp.exe", "SnippingTool.exe"]\n}\n')
+		.. '  "always_ignored": ["LockApp.exe", "SnippingTool.exe"],\n  "capture": null\n}\n')
 	assert(core.status_json("1", {}):find('"ignored": %[%]'))
+end)
+
+test("status file reports what auto-detect couldn't capture", function()
+	local text = core.status_json("1", {}, { state = "failed", game = "Odd \"Game\"", executable = "Odd.exe" })
+	assert(text:find('"capture": { "state": "failed", "game": "Odd \\"Game\\"", "executable": "Odd.exe" }', 1, true), text)
+end)
+
+---------------------------------------------------------------------------
+-- Auto-detect
+
+test("encode_window_string is the inverse of parse_window_string", function()
+	local s = core.encode_window_string("Lords of the Fallen II: Beta # 1", "Unreal:Window", "LOTF2-Win64-Shipping.exe")
+	eq(s, "Lords of the Fallen II#3A Beta #22 1:Unreal#3AWindow:LOTF2-Win64-Shipping.exe")
+	local w = core.parse_window_string(s)
+	eq(w.title, "Lords of the Fallen II: Beta # 1"); eq(w.class, "Unreal:Window"); eq(w.exe, "LOTF2-Win64-Shipping.exe")
+	eq(core.encode_window_string(nil, "", "a.exe"), "::a.exe")
+	local odd = core.parse_window_string(core.encode_window_string("#3A#22", "", "x.exe"))
+	eq(odd.title, "#3A#22", "escapes in the title survive")
+end)
+
+test("is_fullscreen: covers the monitor, not maximized with a title bar", function()
+	local mon = { left = 0, top = 0, right = 2560, bottom = 1440 }
+	local fs = core.is_fullscreen
+	eq(fs({ left = 0, top = 0, right = 2560, bottom = 1440 }, mon), true)
+	eq(fs({ left = -8, top = -8, right = 2568, bottom = 1448 }, mon, false, true, false), true, "borderless maximized")
+	eq(fs({ left = -8, top = -8, right = 2568, bottom = 1448 }, mon, false, true, true), false, "maximized window")
+	eq(fs({ left = -8, top = -8, right = 2568, bottom = 1400 }, mon), false, "taskbar visible")
+	eq(fs({ left = 1, top = 0, right = 2558, bottom = 1440 }, mon), true, "2 px short still counts")
+	eq(fs({ left = 0, top = 0, right = 2557, bottom = 1440 }, mon), false, "3 px short doesn't")
+	eq(fs({ left = 0, top = 0, right = 2560, bottom = 1440 }, mon, true), false, "minimized")
+	local second = { left = 2560, top = 0, right = 4480, bottom = 1080 }
+	eq(fs({ left = 2560, top = 0, right = 4480, bottom = 1080 }, second), true, "second monitor")
+	eq(fs({ left = 0, top = 0, right = 2560, bottom = 1440 }, second), false)
+	eq(fs({ left = 0, top = 0, right = 0, bottom = 0 }, { left = 0, top = 0, right = 0, bottom = 0 }), false)
+end)
+
+local function fgwin(exe, pid, extra)
+	local w = { pid = pid or 100, exe = exe, title = exe .. " title", class = "GameWindow", fullscreen = true }
+	for k, v in pairs(extra or {}) do w[k] = v end
+	return w
+end
+
+-- Runs auto-detect from t0 to t1 with the same input; returns all actions.
+local function run_detect(d, input, t0, t1, ign)
+	local out = {}
+	for now = t0, t1 do
+		for _, a in ipairs(d:step(input, now, ign or ignore, {})) do out[#out + 1] = a end
+	end
+	return out
+end
+
+test("autodetect: a fullscreen window nothing hooks gets the source after the wait", function()
+	local d = core.new_autodetect()
+	local input = { fg = fgwin("Odd.exe"), detected = false, picture = false, alive = true, target = "" }
+	eq(types(run_detect(d, input, 0, core.HOOK_WAIT - 1)), "")
+	local a = d:step(input, core.HOOK_WAIT, ignore, {})
+	eq(types(a), "point")
+	eq(a[1].exe, "Odd.exe"); eq(a[1].title, "Odd.exe title"); eq(a[1].class, "GameWindow")
+	eq(d:status().state, "waiting"); eq(d:status().game, "Odd")
+	eq(d:pointed_pid(), 100)
+end)
+
+test("autodetect: picture means capturing, no warning", function()
+	local d = core.new_autodetect()
+	local input = { fg = fgwin("Odd.exe"), alive = true, target = "" }
+	run_detect(d, input, 0, core.HOOK_WAIT)
+	input.target, input.picture, input.detected = "Odd.exe", true, true
+	eq(types(run_detect(d, input, 16, 100)), "")
+	eq(d:status().state, "capturing")
+end)
+
+test("autodetect: no picture warns once per game session", function()
+	local d = core.new_autodetect()
+	local input = { fg = fgwin("Odd.exe"), alive = true, target = "" }
+	run_detect(d, input, 0, 15)
+	input.target = "Odd.exe"
+	eq(types(run_detect(d, input, 16, 15 + core.WINDOW_PICTURE_WAIT - 1)), "")
+	local a = d:step(input, 15 + core.WINDOW_PICTURE_WAIT, ignore, {})
+	eq(types(a), "failed"); eq(a[1].game, "Odd"); eq(a[1].exe, "Odd.exe")
+	eq(d:status().state, "failed")
+	-- Alt-tab and back, a resolution change: still the same session.
+	eq(types(run_detect(d, { fg = fgwin("Odd.exe", 100, { fullscreen = false }), alive = true, target = "Odd.exe" }, 21, 30)), "")
+	eq(types(run_detect(d, input, 31, 200)), "", "no second warning or re-point")
+	-- The game closes: the session ends, but the source keeps the window.
+	input.alive, input.fg = false, nil
+	eq(types(run_detect(d, input, 201, 202)), "")
+	eq(d:status(), nil)
+	-- Next run of the game: a new session, warned again.
+	input.alive, input.fg = true, fgwin("Odd.exe", 200)
+	eq(types(run_detect(d, input, 300, 300 + core.HOOK_WAIT + core.WINDOW_PICTURE_WAIT)), "point,failed")
+end)
+
+test("autodetect: a late picture still counts", function()
+	local d = core.new_autodetect()
+	local input = { fg = fgwin("Odd.exe"), alive = true, target = "" }
+	run_detect(d, input, 0, 30)
+	eq(d:status().state, "failed")
+	input.picture = true
+	d:step(input, 31, ignore, {})
+	eq(d:status().state, "capturing")
+end)
+
+test("autodetect: Game Capture hooking late clears the failure", function()
+	local d = core.new_autodetect()
+	local input = { fg = fgwin("Odd.exe"), alive = true, target = "Odd.exe" }
+	run_detect(d, input, 0, 30)
+	eq(d:status().state, "failed")
+	input.detected = true
+	eq(types(d:step(input, 31, ignore, {})), "")
+	eq(d:status().state, "capturing")
+end)
+
+test("autodetect: the wait restarts on alt-tab, another window or a hook", function()
+	local d = core.new_autodetect()
+	local input = { fg = fgwin("Odd.exe"), alive = true, target = "" }
+	run_detect(d, input, 0, 10)
+	d:step({ fg = fgwin("Odd.exe", 100, { fullscreen = false }) }, 11, ignore, {})
+	eq(types(run_detect(d, input, 12, 12 + core.HOOK_WAIT - 1)), "", "alt-tab restarts the wait")
+	d:step({ fg = fgwin("Other.exe", 101) }, 30, ignore, {})
+	eq(types(run_detect(d, input, 31, 31 + core.HOOK_WAIT - 1)), "", "another window restarts it")
+	eq(types(run_detect(d, { fg = fgwin("Odd.exe"), detected = true }, 50, 100)), "", "Game Capture hooked it")
+end)
+
+test("autodetect: skips ignored apps, OBS's refused apps, the desktop and windows", function()
+	local d = core.new_autodetect()
+	local ign = core.ignore_set("Movies.exe", "Slides.exe")
+	for _, fg in ipairs({
+		fgwin("Movies.exe"), fgwin("slides.EXE"), fgwin("LockApp.exe"), fgwin("Taskmgr.exe"),
+		fgwin("Battle.net.exe"), fgwin("obs64.exe"), fgwin("Odd.exe", 1, { class = "WorkerW" }),
+		fgwin("Odd.exe", 1, { fullscreen = false }), fgwin("", 1), nil,
+	}) do
+		eq(types(run_detect(d, { fg = fg, alive = true, target = "" }, 0, 60, ign)), "", fg and fg.exe or "nil")
+	end
+end)
+
+test("autodetect: ignoring the app the source points at clears it", function()
+	local d = core.new_autodetect()
+	local input = { fg = fgwin("Odd.exe"), alive = true, target = "" }
+	run_detect(d, input, 0, 30)
+	input.target = "Odd.exe"
+	local ign = core.ignore_set("Odd.exe", nil)
+	eq(types(d:step(input, 31, ign, {})), "clear")
+	eq(d:status(), nil)
+	-- A saved target from an earlier session is cleared too.
+	local d2 = core.new_autodetect()
+	eq(types(d2:step({ target = "odd.exe" }, 0, ign, {})), "clear")
+end)
+
+test("autodetect: a different fullscreen game takes over the source", function()
+	local d = core.new_autodetect()
+	run_detect(d, { fg = fgwin("Odd.exe"), alive = true, target = "" }, 0, 30)
+	local a = run_detect(d, { fg = fgwin("Next.exe", 101), alive = true, target = "Odd.exe" }, 31, 31 + core.HOOK_WAIT)
+	eq(types(a), "point"); eq(a[1].exe, "Next.exe")
+	eq(d:pointed_pid(), 101)
+end)
+
+test("autodetect: the game name uses the mapping", function()
+	local d = core.new_autodetect()
+	local input = { fg = fgwin("C:\\Games\\RDR2.exe"), alive = true, target = "" }
+	for now = 0, 20 do d:step(input, now, ignore, core.parse_mapping("RDR2.exe=Red Dead Redemption 2")) end
+	eq(d:status().game, "Red Dead Redemption 2"); eq(d:status().executable, "RDR2.exe")
+end)
+
+test("sidecar trigger for auto-detect's Window Capture", function()
+	local m = new()
+	m:on_hook("Odd.exe", "", 0, "auto")
+	obs_start(m, 0)
+	eq(obs_stop(m, 5)[1].data.trigger, "auto_window_capture")
 end)
 
 print(string.format("%d passed, %d failed", passed, failed))

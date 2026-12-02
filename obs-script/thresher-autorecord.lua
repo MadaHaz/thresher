@@ -10,7 +10,7 @@
 local obs = obslua
 local core = dofile(script_path() .. "thresher_core.lua")
 
-local VERSION = "0.4.0"
+local VERSION = "0.5.0"
 local DEFAULT_MAPPING = [[
 # One per line: executable=Game name
 # Overwatch.exe=Overwatch
@@ -31,17 +31,35 @@ local tick_count = 0
 local obs_ignore_text = "" -- the ignore list typed in these settings
 local file_ignore_text = nil -- Thresher's ignored-apps.txt, or nil when missing
 local shared_dir = nil -- %APPDATA%\Thresher, found at load
+local status_written = nil -- text of the status file we last wrote
+local detect = core.new_autodetect()
+local autodetect = true -- the "auto-detect" setting
+
+-- The Window Capture source auto-detect aims at games Game Capture can't hook.
+local AUTO_SOURCE = "Thresher Window Capture"
+local WINDOW_METHOD_WGC = 2     -- "Windows 10 (1903 and up)"
+local WINDOW_PRIORITY_EXE = 2   -- "Match title, otherwise find window of same executable"
 
 -- Sources whose picture means something is being captured. Others (images,
 -- text, colour) always have one.
 local CAPTURE_IDS = { game_capture = true, window_capture = true, monitor_capture = true, dshow_input = true }
 
+-- script_log reaches both the Script Log window and the OBS log (with the
+-- script's name in front); blog only reaches the OBS log.
+local function write_log(level, text)
+	if obs.script_log then
+		obs.script_log(level, text)
+	else
+		obs.blog(level, text)
+	end
+end
+
 local function log(fmt, ...)
-	obs.blog(obs.LOG_INFO, string.format(fmt, ...))
+	write_log(obs.LOG_INFO, string.format(fmt, ...))
 end
 
 local function warn(fmt, ...)
-	obs.blog(obs.LOG_WARNING, string.format(fmt, ...))
+	write_log(obs.LOG_WARNING, string.format(fmt, ...))
 end
 
 ---------------------------------------------------------------------------
@@ -78,13 +96,18 @@ local function write_file(path, text)
 	return true
 end
 
--- Tells Thresher which apps this script's own settings ignore. Only written
--- when Thresher is installed, so script-only users get no new folder.
-local function write_status()
+-- Tells Thresher which apps this script's own settings ignore, and which
+-- game auto-detect couldn't capture. Only written when Thresher is
+-- installed, so script-only users get no new folder. Skipped when nothing
+-- changed.
+local function write_status(force)
 	local dir = shared_dir
 	if not dir or not (obs.os_file_exists and obs.os_file_exists(dir)) then return end
-	local text = core.status_json(VERSION, core.split_list(obs_ignore_text))
-	if not write_file(dir .. "/obs-script-status.json", text) then
+	local text = core.status_json(VERSION, core.split_list(obs_ignore_text), detect:status())
+	if text == status_written and not force then return end
+	if write_file(dir .. "/obs-script-status.json", text) then
+		status_written = text
+	else
 		warn("couldn't write %s/obs-script-status.json", dir)
 	end
 end
@@ -129,12 +152,124 @@ local function load_win()
 			uint32_t style, int x, int y, int w, int h, void *parent, void *menu, void *instance, void *param);
 		int DestroyWindow(void *hwnd);
 		int MultiByteToWideChar(uint32_t codepage, uint32_t flags, const char *s, int n, uint16_t *out, int out_n);
+		int WideCharToMultiByte(uint32_t codepage, uint32_t flags, const uint16_t *w, int n, char *out, int out_n,
+			const char *default_char, int *used_default);
+
+		typedef struct { int32_t left, top, right, bottom; } thresher_rect;
+		typedef struct {
+			uint32_t cbSize; thresher_rect rcMonitor; thresher_rect rcWork; uint32_t dwFlags;
+		} thresher_monitorinfo;
+		void *GetForegroundWindow(void);
+		int GetWindowRect(void *hwnd, thresher_rect *rect);
+		void *MonitorFromWindow(void *hwnd, uint32_t flags);
+		int GetMonitorInfoW(void *monitor, thresher_monitorinfo *info);
+		int32_t GetWindowLongW(void *hwnd, int index);
+		int IsIconic(void *hwnd);
+		int IsZoomed(void *hwnd);
+		int GetWindowTextW(void *hwnd, uint16_t *text, int max);
+		int GetClassNameW(void *hwnd, uint16_t *name, int max);
+		uint32_t GetWindowThreadProcessId(void *hwnd, uint32_t *pid);
+		uint32_t GetCurrentProcessId(void);
+		void *OpenProcess(uint32_t access, int inherit, uint32_t pid);
+		int QueryFullProcessImageNameW(void *process, uint32_t flags, uint16_t *name, uint32_t *size);
+		int GetExitCodeProcess(void *process, uint32_t *code);
+		int CloseHandle(void *handle);
 	]])
 	if not ok then return win end
 	local ok_shell, shell32 = pcall(ffi.load, "shell32")
-	if not ok_shell then return win end
-	win = { ffi = ffi, C = ffi.C, shell32 = shell32 }
+	local ok_bit, bit = pcall(require, "bit")
+	if not ok_shell or not ok_bit then return win end
+	win = { ffi = ffi, C = ffi.C, shell32 = shell32, bit = bit }
 	return win
+end
+
+-- UTF-8 from n WCHARs.
+local function utf8(w, wide, n)
+	if n <= 0 then return "" end
+	local size = w.C.WideCharToMultiByte(65001, 0, wide, n, nil, 0, nil, nil)
+	if size <= 0 then return "" end
+	local buf = w.ffi.new("char[?]", size)
+	w.C.WideCharToMultiByte(65001, 0, wide, n, buf, size, nil, nil)
+	return w.ffi.string(buf, size)
+end
+
+local PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+local STILL_ACTIVE = 259
+local GWL_STYLE = -16
+local WS_CAPTION = 0x00C00000
+local MONITOR_DEFAULTTONEAREST = 2
+
+-- Full path of a process's executable, or nil.
+local function process_exe(w, pid)
+	local h = w.C.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
+	if h == nil then return nil end
+	local buf = w.ffi.new("uint16_t[1024]")
+	local size = w.ffi.new("uint32_t[1]", 1024)
+	local path = nil
+	if w.C.QueryFullProcessImageNameW(h, 0, buf, size) ~= 0 then path = utf8(w, buf, size[0]) end
+	w.C.CloseHandle(h)
+	return path
+end
+
+local function process_alive(pid)
+	local w = load_win()
+	if not w or not pid then return false end
+	local ok, alive = pcall(function()
+		local h = w.C.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
+		if h == nil then return false end
+		local code = w.ffi.new("uint32_t[1]")
+		local running = w.C.GetExitCodeProcess(h, code) ~= 0 and code[0] == STILL_ACTIVE
+		w.C.CloseHandle(h)
+		return running
+	end)
+	return ok and alive
+end
+
+local function rect(r)
+	return { left = r.left, top = r.top, right = r.right, bottom = r.bottom }
+end
+
+local foreground_failed = false -- logged once
+
+-- The foreground window as auto-detect sees it: { pid, fullscreen, exe,
+-- title, class }, with exe, title and class only for fullscreen windows.
+-- nil when there is none, it's OBS's own, or ffi isn't usable.
+local function foreground()
+	local w = load_win()
+	if not w then return nil end
+	local ok, fg = pcall(function()
+		local ffi, C = w.ffi, w.C
+		local hwnd = C.GetForegroundWindow()
+		if hwnd == nil then return nil end
+		local pid = ffi.new("uint32_t[1]")
+		C.GetWindowThreadProcessId(hwnd, pid)
+		if pid[0] == 0 or pid[0] == C.GetCurrentProcessId() then return nil end
+		local r = ffi.new("thresher_rect")
+		local mi = ffi.new("thresher_monitorinfo")
+		mi.cbSize = ffi.sizeof(mi)
+		if C.GetWindowRect(hwnd, r) == 0
+			or C.GetMonitorInfoW(C.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), mi) == 0 then
+			return nil
+		end
+		local caption = w.bit.band(C.GetWindowLongW(hwnd, GWL_STYLE), WS_CAPTION) == WS_CAPTION
+		local fg = { pid = pid[0] }
+		fg.fullscreen = core.is_fullscreen(rect(r), rect(mi.rcMonitor),
+			C.IsIconic(hwnd) ~= 0, C.IsZoomed(hwnd) ~= 0, caption)
+		if not fg.fullscreen then return fg end
+		local text = ffi.new("uint16_t[512]")
+		fg.title = utf8(w, text, C.GetWindowTextW(hwnd, text, 512))
+		fg.class = utf8(w, text, C.GetClassNameW(hwnd, text, 512))
+		fg.exe = core.basename(process_exe(w, pid[0]) or "")
+		return fg
+	end)
+	if not ok then
+		if not foreground_failed then
+			foreground_failed = true
+			warn("couldn't read the foreground window: %s", tostring(fg))
+		end
+		return nil
+	end
+	return fg
 end
 
 -- Copies UTF-8 text into a fixed WCHAR array, cut to fit.
@@ -275,6 +410,7 @@ local function reconcile()
 	if not changed then return end
 	local now = os.time()
 	if e then
+		if via == "window" and e.key == AUTO_SOURCE then via = "auto" end
 		local actions, why = machine:on_hook(e.exe, e.title, now, via)
 		log("hooked %s (%s) via %s '%s' -> %s", e.exe, e.title,
 			via == "game" and "Game Capture" or "Window Capture", e.key, why)
@@ -305,20 +441,24 @@ end
 
 -- Window Capture has no hooked signal, so poll: a source counts when it is
 -- shown in a scene and has a picture (width is 0 while its window is missing).
+-- Auto-detect's own source counts while auto-detect is on, even when the
+-- user's Window Capture sources don't.
 local function poll_windows()
 	local seen = {}
-	if watch_windows then
+	if watch_windows or autodetect then
 		local sources = obs.obs_enum_sources()
 		if sources then
 			for _, s in ipairs(sources) do
-				if obs.obs_source_get_unversioned_id(s) == "window_capture"
+				local name = obs.obs_source_get_name(s)
+				local wanted = (name == AUTO_SOURCE and autodetect) or (name ~= AUTO_SOURCE and watch_windows)
+				if wanted and obs.obs_source_get_unversioned_id(s) == "window_capture"
 					and obs.obs_source_showing(s)
 					and obs.obs_source_get_width(s) > 0 then
 					local st = obs.obs_source_get_settings(s)
 					local w = core.parse_window_string(obs.obs_data_get_string(st, "window"))
 					obs.obs_data_release(st)
 					if w then
-						seen[#seen + 1] = { key = obs.obs_source_get_name(s), exe = w.exe, title = w.title }
+						seen[#seen + 1] = { key = name, exe = w.exe, title = w.title }
 					end
 				end
 			end
@@ -345,6 +485,130 @@ local function has_picture()
 		obs.source_list_release(sources)
 	end
 	return found
+end
+
+---------------------------------------------------------------------------
+-- Auto-detect's Window Capture source
+---------------------------------------------------------------------------
+
+-- Our source, or nil when it doesn't exist or the name is taken by another
+-- kind (then the second value is true). The caller releases it.
+local function get_auto_source()
+	local src = obs.obs_get_source_by_name(AUTO_SOURCE)
+	if src and obs.obs_source_get_unversioned_id(src) ~= "window_capture" then
+		obs.obs_source_release(src)
+		return nil, true
+	end
+	return src, false
+end
+
+-- The executable our source points at ("" for none), and whether it has a
+-- picture on the program output.
+local function auto_source_state()
+	local src = get_auto_source()
+	if not src then return "", false end
+	local st = obs.obs_source_get_settings(src)
+	local w = core.parse_window_string(obs.obs_data_get_string(st, "window"))
+	obs.obs_data_release(st)
+	local picture = obs.obs_source_active(src) and obs.obs_source_get_width(src) > 0
+	obs.obs_source_release(src)
+	return w and w.exe or "", picture
+end
+
+-- Scales an item to fit the canvas, so a game at another resolution still fills it.
+local function fit_to_canvas(item)
+	local ovi = obs.obs_video_info()
+	if not obs.obs_get_video_info(ovi) then return end
+	local size = obs.vec2()
+	size.x, size.y = ovi.base_width, ovi.base_height
+	obs.obs_sceneitem_set_bounds_type(item, obs.OBS_BOUNDS_SCALE_INNER)
+	obs.obs_sceneitem_set_bounds_alignment(item, 0) -- centred
+	obs.obs_sceneitem_set_bounds(item, size)
+end
+
+-- Puts our source in the scene being recorded, unless it's already there,
+-- just below the Game Capture source so a hooked game stays on top. Other
+-- items are left as they are.
+local function add_to_scene(src)
+	local scene_src = obs.obs_frontend_get_current_scene()
+	if not scene_src then return end
+	local scene = obs.obs_scene_from_source(scene_src)
+	if scene and not obs.obs_scene_find_source_recursive(scene, AUTO_SOURCE) then
+		local item = obs.obs_scene_add(scene, src)
+		if item then
+			fit_to_canvas(item)
+			local gc = attached_name and obs.obs_scene_find_source(scene, attached_name)
+			if gc then
+				obs.obs_sceneitem_set_order_position(item, obs.obs_sceneitem_get_order_position(gc))
+			end
+			log("added '%s' to scene '%s'", AUTO_SOURCE, obs.obs_source_get_name(scene_src))
+		end
+	end
+	obs.obs_source_release(scene_src)
+end
+
+-- Aims our source at a window, creating it the first time.
+local function point_auto_source(exe, title, class)
+	local st = obs.obs_data_create()
+	obs.obs_data_set_string(st, "window", core.encode_window_string(title, class, exe))
+	obs.obs_data_set_int(st, "method", WINDOW_METHOD_WGC)
+	obs.obs_data_set_int(st, "priority", WINDOW_PRIORITY_EXE)
+	local src, taken = get_auto_source()
+	if src then
+		obs.obs_source_update(src, st)
+	elseif taken then
+		warn("another kind of source is called '%s'; rename it so auto-detect can use the name", AUTO_SOURCE)
+	else
+		src = obs.obs_source_create("window_capture", AUTO_SOURCE, st, nil)
+	end
+	obs.obs_data_release(st)
+	if not src then return end
+	add_to_scene(src)
+	obs.obs_source_release(src)
+end
+
+local function clear_auto_source()
+	local src = get_auto_source()
+	if not src then return end
+	local st = obs.obs_data_create()
+	obs.obs_data_set_string(st, "window", "")
+	obs.obs_source_update(src, st)
+	obs.obs_data_release(st)
+	obs.obs_source_release(src)
+	log("'%s' no longer captures an ignored app", AUTO_SOURCE)
+end
+
+local function run_detect(actions)
+	for _, a in ipairs(actions) do
+		if a.type == "point" then
+			log("Game Capture hasn't hooked fullscreen %s (%s) for %d s; pointing '%s' at it",
+				a.exe, a.title, core.HOOK_WAIT, AUTO_SOURCE)
+			point_auto_source(a.exe, a.title, a.class)
+		elseif a.type == "clear" then
+			clear_auto_source()
+		elseif a.type == "failed" then
+			warn("can't capture %s (%s): Game Capture didn't hook it and '%s' has no picture. "
+				.. "Open '%s' in OBS, make sure it's visible in the scene you record, and pick the game's window. "
+				.. "If the game runs as administrator, run OBS as administrator too.",
+				a.game, a.exe, AUTO_SOURCE, AUTO_SOURCE)
+			notify("Thresher can't capture " .. a.game,
+				"Game Capture didn't hook it and Window Capture shows nothing. In OBS, open the '"
+				.. AUTO_SOURCE .. "' source and pick the game's window. Thresher's help has more steps.")
+		end
+	end
+end
+
+-- Runs auto-detect once a second.
+local function autodetect_tick(now)
+	local target, picture = auto_source_state()
+	local input = { target = target, picture = picture }
+	if autodetect then
+		input.detected = tracker:effective(machine.ignore) ~= nil
+		input.fg = foreground()
+		input.alive = process_alive(detect:pointed_pid())
+	end
+	run_detect(detect:step(input, now, machine.ignore, machine.mapping))
+	write_status()
 end
 
 local function detach()
@@ -489,6 +753,7 @@ local function tick()
 	local now = os.time()
 	run(machine:on_tick(now))
 	run(machine:on_picture(has_picture(), now))
+	autodetect_tick(now)
 	tick_count = tick_count + 1
 	if tick_count % 5 == 0 then
 		attach()
@@ -504,6 +769,7 @@ local function read_settings(settings)
 	source_name = obs.obs_data_get_string(settings, "source")
 	subfolders = obs.obs_data_get_bool(settings, "subfolders")
 	watch_windows = obs.obs_data_get_bool(settings, "watch_windows")
+	autodetect = obs.obs_data_get_bool(settings, "autodetect")
 	obs_ignore_text = obs.obs_data_get_string(settings, "ignore")
 	local opts = {
 		enabled = obs.obs_data_get_bool(settings, "enabled"),
@@ -538,8 +804,9 @@ function script_description()
 	return [[<b>Thresher auto-record</b> v]] .. VERSION .. [[<br>
 Records automatically while a game is hooked by Game Capture and names each
 file after the game. Window Capture sources shown in a scene count too, for
-games Game Capture can't hook (anti-cheat). Manual recordings still work (named after the hooked
-game, or "Desktop").<br>
+games Game Capture can't hook (anti-cheat). A fullscreen game nothing hooks for 15 s is
+captured through a "Thresher Window Capture" source the script adds. Manual recordings still work
+(named after the hooked game, or "Desktop").<br>
 Apps ignored in Thresher's Settings are skipped too, as well as the ones listed here.]]
 end
 
@@ -554,6 +821,8 @@ function script_properties()
 		return true
 	end)
 	obs.obs_properties_add_bool(props, "watch_windows", "Also record when a Window Capture source finds its window")
+	obs.obs_properties_add_bool(props, "autodetect",
+		"Auto-detect fullscreen games Game Capture can't hook (uses a '" .. AUTO_SOURCE .. "' source)")
 	obs.obs_properties_add_int(props, "grace", "Stop delay after game closes (s)", 0, 300, 1)
 	obs.obs_properties_add_bool(props, "subfolders", "Per-game subfolders")
 	obs.obs_properties_add_text(props, "ignore", "Ignored executables (one per line)", obs.OBS_TEXT_MULTILINE)
@@ -567,6 +836,7 @@ function script_defaults(settings)
 	obs.obs_data_set_default_int(settings, "grace", 10)
 	obs.obs_data_set_default_bool(settings, "subfolders", true)
 	obs.obs_data_set_default_bool(settings, "watch_windows", true)
+	obs.obs_data_set_default_bool(settings, "autodetect", true)
 	obs.obs_data_set_default_string(settings, "ignore", table.concat(core.DEFAULT_IGNORE, "\n"))
 	obs.obs_data_set_default_string(settings, "mapping", DEFAULT_MAPPING)
 end
@@ -588,11 +858,15 @@ function script_load(settings)
 	end
 	-- On OBS startup sources don't exist yet; FINISHED_LOADING attaches later.
 	attach()
+	if not load_win() then warn("LuaJIT ffi isn't usable: no notifications and no auto-detect") end
 	log("loaded v%s", VERSION)
 end
 
 function script_unload()
 	obs.timer_remove(tick)
+	-- Nothing is being watched any more, so don't leave a warning for Thresher.
+	detect = core.new_autodetect()
+	write_status()
 	remove_tray()
 	restore_format()
 	detach()
