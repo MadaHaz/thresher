@@ -13,6 +13,10 @@ M.DEFAULT_IGNORE = {
 	"explorer.exe", "steamwebhelper.exe", "Discord.exe", "obs64.exe",
 }
 
+-- Windows apps that are never games but that Game Capture tries to hook.
+-- Always ignored, so they reach users who have edited their own list.
+M.ALWAYS_IGNORE = { "LockApp.exe", "SnippingTool.exe" }
+
 ---------------------------------------------------------------------------
 -- Naming
 ---------------------------------------------------------------------------
@@ -50,13 +54,45 @@ function M.parse_mapping(text)
 	return map
 end
 
+-- Splits a list separated by newlines or commas, keeping order and spelling
+-- and dropping duplicates (compared case-insensitively).
+function M.split_list(text)
+	local list, seen = {}, {}
+	for item in (text or ""):gmatch("[^\r\n,]+") do
+		item = trim(item)
+		if item ~= "" and not seen[item:lower()] then
+			seen[item:lower()] = true
+			list[#list + 1] = item
+		end
+	end
+	return list
+end
+
 -- Parses a list separated by newlines or commas into a lower-cased set.
 function M.parse_list(text)
 	local set = {}
-	for item in (text or ""):gmatch("[^\r\n,]+") do
-		item = trim(item)
-		if item ~= "" then set[item:lower()] = true end
+	for _, item in ipairs(M.split_list(text)) do set[item:lower()] = true end
+	return set
+end
+
+-- Parses Thresher's ignored-apps.txt: one executable per line, # for comments.
+-- Lines that aren't a plain "name.exe" are skipped, so a damaged file adds nothing.
+function M.parse_ignore_file(text)
+	local set = {}
+	for line in (text or ""):gmatch("[^\r\n]+") do
+		line = trim(line)
+		if line:sub(1, 1) ~= "#" and line:match("^[^%c<>:\"/\\|%?%*]+%.[eE][xX][eE]$") then
+			set[line:lower()] = true
+		end
 	end
+	return set
+end
+
+-- Everything ignored: the OBS script's list, Thresher's file and ALWAYS_IGNORE.
+function M.ignore_set(obs_text, file_text)
+	local set = M.parse_list(obs_text)
+	for exe in pairs(M.parse_ignore_file(file_text)) do set[exe] = true end
+	for _, exe in ipairs(M.ALWAYS_IGNORE) do set[exe:lower()] = true end
 	return set
 end
 
@@ -246,7 +282,23 @@ function M.json_encode(obj, keys)
 	return "{\n" .. table.concat(parts, ",\n") .. "\n}\n"
 end
 
-M.SIDECAR_KEYS = { "game", "executable", "window_title", "start", "end", "manual", "obs_version", "thresher_version" }
+M.SIDECAR_KEYS = { "game", "executable", "window_title", "start", "end", "manual", "trigger", "obs_version", "thresher_version" }
+
+local function json_list(items)
+	local parts = {}
+	for i, v in ipairs(items) do parts[i] = json_string(v) end
+	return "[" .. table.concat(parts, ", ") .. "]"
+end
+
+-- The status file the script leaves for Thresher, so it can show the
+-- entries that are only in the OBS script's settings.
+function M.status_json(version, ignored)
+	return "{\n"
+		.. '  "version": ' .. json_string(version) .. ",\n"
+		.. '  "ignored": ' .. json_list(ignored) .. ",\n"
+		.. '  "always_ignored": ' .. json_list(M.ALWAYS_IGNORE) .. "\n"
+		.. "}\n"
+end
 
 ---------------------------------------------------------------------------
 -- State machine
@@ -255,10 +307,12 @@ M.SIDECAR_KEYS = { "game", "executable", "window_title", "start", "end", "manual
 --   { type = "start" }                     call obs_frontend_recording_start()
 --   { type = "stop" }                      call obs_frontend_recording_stop()
 --   { type = "sidecar", data = {...} }     write the JSON next to the video
+--   { type = "warn", game = "..." }        tell the user nothing is being captured
 --
 -- Recordings the script starts are "auto": they stop after the game unhooks
 -- (plus a grace period) and are split when a different game hooks.
--- Recordings the user starts by hand are "manual" and never touched.
+-- Recordings the user starts by hand are "manual" and never stopped; if no
+-- capture source has a picture they only get a warning.
 ---------------------------------------------------------------------------
 
 local Machine = {}
@@ -278,26 +332,8 @@ function M.new_machine(opts)
 	m.auto_requested = nil -- time we called start; cleared by STARTING
 	m.start_after_stop = false -- start a new auto recording once the stop lands
 	m.stopping = false
+	m.dark_since = nil     -- time since which no capture source has had a picture
 	return m
-end
-
-function Machine:configure(opts)
-	if opts.grace then self.grace = opts.grace end
-	if opts.enabled ~= nil then self.enabled = opts.enabled end
-	if opts.ignore then self.ignore = opts.ignore end
-	if opts.mapping then self.mapping = opts.mapping end
-	if self.hooked then
-		self.hooked.game = M.game_name(self.hooked.exe, self.mapping)
-	end
-end
-
--- If OBS refuses to start (bad path, low disk), STARTING never fires; give up
--- waiting after this many seconds so later hooks can try again.
-M.START_TIMEOUT = 15
-
-local function request_start(self, actions, now)
-	self.auto_requested = now
-	actions[#actions + 1] = { type = "start" }
 end
 
 local function request_stop(self, actions)
@@ -308,14 +344,57 @@ local function request_stop(self, actions)
 	end
 end
 
--- A game capture source hooked a window.
-function Machine:on_hook(exe, title, now)
+-- Returns actions: an auto recording of an app that is now ignored stops.
+function Machine:configure(opts, now)
+	local actions = {}
+	if opts.grace then self.grace = opts.grace end
+	if opts.enabled ~= nil then self.enabled = opts.enabled end
+	if opts.mapping then self.mapping = opts.mapping end
+	if opts.ignore then
+		self.ignore = opts.ignore
+		if self.hooked and M.is_ignored(self.hooked.exe, self.ignore) then
+			self.hooked = nil
+			self.start_after_stop = false
+		end
+		local cur = self.current
+		if self.recording and cur and not cur.manual and M.is_ignored(cur.exe, self.ignore) then
+			self.start_after_stop = false
+			request_stop(self, actions)
+		end
+	end
+	if self.hooked then
+		self.hooked.game = M.game_name(self.hooked.exe, self.mapping)
+	end
+	return actions
+end
+
+-- If OBS refuses to start (bad path, low disk), STARTING never fires; give up
+-- waiting after this many seconds so later hooks can try again.
+M.START_TIMEOUT = 15
+
+-- An auto recording stops after the grace period with no picture, but never
+-- sooner than this, so a re-hook or alt-tab doesn't split it.
+M.MIN_PICTURE_WAIT = 5
+-- A manual recording with no picture for this long gets one warning.
+M.MANUAL_WARN_AFTER = 30
+
+local TRIGGERS = { game = "game_capture", window = "window_capture" }
+
+local function request_start(self, actions, now)
+	self.auto_requested = now
+	self.requested_via = self.hooked and self.hooked.via
+	actions[#actions + 1] = { type = "start" }
+end
+
+-- A capture source found a game. via is "game" (Game Capture, the default)
+-- or "window" (Window Capture).
+function Machine:on_hook(exe, title, now, via)
 	local actions = {}
 	if M.is_ignored(exe, self.ignore) then
 		return actions, "ignored"
 	end
 	local game = M.game_name(exe, self.mapping)
-	self.hooked = { exe = M.basename(exe), title = title or "", game = game }
+	self.hooked = { exe = M.basename(exe), title = title or "", game = game, via = via or "game" }
 	if not self.enabled then
 		return actions, "disabled"
 	end
@@ -369,6 +448,29 @@ function Machine:on_tick(now)
 	return actions
 end
 
+-- Called periodically with whether any capture source has a picture. Only
+-- capture sources count, so a dark game scene or loading screen still does.
+function Machine:on_picture(has, now)
+	local actions = {}
+	local cur = self.current
+	if has or not self.recording or not cur or self.stopping then
+		self.dark_since = nil
+		return actions
+	end
+	self.dark_since = self.dark_since or now
+	local dark = now - self.dark_since
+	if cur.manual then
+		if not cur.warned and dark >= M.MANUAL_WARN_AFTER then
+			cur.warned = true
+			actions[#actions + 1] = { type = "warn", game = cur.game }
+		end
+	elseif dark >= math.max(self.grace, M.MIN_PICTURE_WAIT) then
+		self.start_after_stop = false
+		request_stop(self, actions)
+	end
+	return actions
+end
+
 -- OBS is about to start recording (auto or manual). Returns the info used to
 -- name the file; the glue sets FilenameFormatting from info.game.
 function Machine:on_recording_starting(now)
@@ -377,14 +479,22 @@ function Machine:on_recording_starting(now)
 	self.recording = true
 	self.stopping = false
 	self.stop_deadline = nil
+	self.dark_since = nil
 	local h = self.hooked
 	self.current = {
 		game = h and h.game or M.DESKTOP_NAME,
 		exe = h and h.exe or "",
 		title = h and h.title or "",
 		manual = manual,
+		trigger = manual and "manual" or TRIGGERS[self.requested_via] or TRIGGERS.game,
 		start = now,
 	}
+	self.requested_via = nil
+	-- The game unhooked between our start request and OBS starting: nothing
+	-- will unhook again to stop this one, so start the grace period now.
+	if not manual and not h then
+		self.stop_deadline = now + self.grace
+	end
 	return self.current
 end
 
@@ -415,6 +525,7 @@ function Machine:on_recording_stopped(now, obs_version)
 				start = M.iso_local(cur.start),
 				["end"] = M.iso_local(now),
 				manual = cur.manual,
+				trigger = cur.trigger,
 				obs_version = obs_version,
 			},
 		}

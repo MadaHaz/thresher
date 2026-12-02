@@ -327,5 +327,147 @@ test("tracker + machine: window detection records and stops after grace", functi
 	eq(types(step(12)), "stop")
 end)
 
+---------------------------------------------------------------------------
+-- Start/unhook race
+
+test("game unhooking before OBS starts still stops the Desktop recording", function()
+	local m = new()
+	eq(types(m:on_hook("Hades.exe", "", 0)), "start")
+	m:on_unhook(1)
+	local info = obs_start(m, 2)
+	eq(info.manual, false); eq(info.game, "Desktop")
+	eq(types(m:on_tick(11)), "")
+	eq(types(m:on_tick(12)), "stop")
+end)
+
+test("game unhooking before OBS starts and returning keeps recording", function()
+	local m = new()
+	m:on_hook("Hades.exe", "", 0)
+	m:on_unhook(1)
+	m:on_hook("Hades.exe", "", 1)
+	eq(obs_start(m, 2).game, "Hades")
+	eq(types(m:on_tick(30)), "")
+end)
+
+---------------------------------------------------------------------------
+-- Ignore lists
+
+test("ignore_set merges OBS's list, Thresher's file and the fixed list", function()
+	local set = core.ignore_set("Chrome.exe, vlc.exe", "# Thresher\nGame Launcher.EXE\n\n  Other.exe  \n")
+	for _, exe in ipairs({ "chrome.exe", "vlc.exe", "game launcher.exe", "other.exe", "lockapp.exe", "snippingtool.exe" }) do
+		eq(set[exe], true, exe)
+	end
+	eq(set["# thresher"], nil)
+end)
+
+test("ignore file: damaged or missing content adds nothing", function()
+	eq(next(core.parse_ignore_file(nil)), nil)
+	eq(next(core.parse_ignore_file("\0\255\254garbage\nC:\\Games\\Hades.exe\nnot an exe\n")), nil)
+	eq(core.parse_ignore_file("ok.exe\n\0bad.exe")["ok.exe"], true)
+end)
+
+test("split_list keeps order and spelling, without duplicates", function()
+	eq(table.concat(core.split_list("Discord.exe\nvlc.exe, discord.EXE\n\n"), "|"), "Discord.exe|vlc.exe")
+end)
+
+test("ignoring the app being auto-recorded stops at once", function()
+	local m = new()
+	m:on_hook("Hades.exe", "", 0); obs_start(m, 0)
+	local a = m:configure({ ignore = core.parse_list("hades.exe") }, 5)
+	eq(types(a), "stop")
+	eq(m.hooked, nil)
+	m:on_unhook(5) -- the tracker drops it on the next poll
+	eq(types(m:on_tick(6)), "")
+	eq(types(obs_stop(m, 7)), "sidecar")
+end)
+
+test("ignoring another app or during a manual recording stops nothing", function()
+	local m = new()
+	m:on_hook("Hades.exe", "", 0); obs_start(m, 0)
+	eq(types(m:configure({ ignore = core.parse_list("other.exe") }, 5)), "")
+	local m2 = new()
+	m2:on_hook("Hades.exe", "", 0)
+	m2.auto_requested = nil
+	obs_start(m2, 0)
+	eq(types(m2:configure({ ignore = core.parse_list("hades.exe") }, 5)), "")
+end)
+
+---------------------------------------------------------------------------
+-- Picture
+
+test("auto recording with no picture stops after the grace period", function()
+	local m = new()
+	m:on_hook("Hades.exe", "", 0); obs_start(m, 0)
+	eq(types(m:on_picture(true, 1)), "")
+	eq(types(m:on_picture(false, 2)), "")
+	eq(types(m:on_picture(false, 11)), "")
+	eq(types(m:on_picture(false, 12)), "stop")
+	eq(types(m:on_picture(false, 13)), "", "only one stop")
+	eq(obs_stop(m, 14)[1].data.game, "Hades")
+end)
+
+test("picture coming back (alt-tab, re-hook) keeps the auto recording", function()
+	local m = new()
+	m:on_hook("Hades.exe", "", 0); obs_start(m, 0)
+	m:on_picture(false, 1)
+	m:on_picture(true, 9)
+	eq(types(m:on_picture(false, 10)), "")
+	eq(types(m:on_picture(false, 19)), "")
+	eq(types(m:on_picture(false, 20)), "stop")
+end)
+
+test("short grace still waits a few seconds for a picture", function()
+	local m = new()
+	m:configure({ grace = 0 })
+	m:on_hook("Hades.exe", "", 0); obs_start(m, 0)
+	eq(types(m:on_picture(false, 1)), "")
+	eq(types(m:on_picture(false, 1 + core.MIN_PICTURE_WAIT - 1)), "")
+	eq(types(m:on_picture(false, 1 + core.MIN_PICTURE_WAIT)), "stop")
+end)
+
+test("manual recording with no picture warns once and keeps recording", function()
+	local m = new()
+	obs_start(m, 0)
+	eq(types(m:on_picture(false, 0)), "")
+	eq(types(m:on_picture(false, core.MANUAL_WARN_AFTER - 1)), "")
+	local a = m:on_picture(false, core.MANUAL_WARN_AFTER)
+	eq(types(a), "warn")
+	eq(types(m:on_picture(true, 100)), "")
+	eq(types(m:on_picture(false, 101)), "")
+	eq(types(m:on_picture(false, 500)), "", "once per recording")
+	obs_stop(m, 501)
+	obs_start(m, 600)
+	m:on_picture(false, 600)
+	eq(types(m:on_picture(false, 600 + core.MANUAL_WARN_AFTER)), "warn", "next recording warns again")
+end)
+
+test("no picture while not recording does nothing", function()
+	local m = new()
+	eq(types(m:on_picture(false, 0)), "")
+	eq(types(m:on_picture(false, 1000)), "")
+end)
+
+---------------------------------------------------------------------------
+-- Sidecar trigger and status file
+
+test("sidecar records what started the recording", function()
+	local m = new()
+	m:on_hook("Hades.exe", "", 0, "window")
+	obs_start(m, 0)
+	eq(obs_stop(m, 5)[1].data.trigger, "window_capture")
+	m:on_hook("Hades.exe", "", 10)
+	obs_start(m, 10)
+	eq(obs_stop(m, 15)[1].data.trigger, "game_capture")
+	obs_start(m, 20)
+	eq(obs_stop(m, 25)[1].data.trigger, "manual")
+end)
+
+test("status file lists the OBS script's own ignore entries", function()
+	local text = core.status_json("0.4.0", { "Discord.exe", 'odd"name.exe' })
+	eq(text, '{\n  "version": "0.4.0",\n  "ignored": ["Discord.exe", "odd\\"name.exe"],\n'
+		.. '  "always_ignored": ["LockApp.exe", "SnippingTool.exe"]\n}\n')
+	assert(core.status_json("1", {}):find('"ignored": %[%]'))
+end)
+
 print(string.format("%d passed, %d failed", passed, failed))
 if failed > 0 then os.exit(1) end

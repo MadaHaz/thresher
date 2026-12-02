@@ -2,6 +2,7 @@
 -- Thresher auto-record for OBS Studio.
 -- Starts recording when a Game Capture source hooks a game (or a Window
 -- Capture source finds its window), stops after the game closes, names files after the game and writes a JSON sidecar.
+-- Stops automatic recordings that capture nothing and warns about manual ones.
 --
 -- Install: Tools -> Scripts -> "+" -> pick this file. Keep thresher_core.lua
 -- in the same folder.
@@ -9,7 +10,7 @@
 local obs = obslua
 local core = dofile(script_path() .. "thresher_core.lua")
 
-local VERSION = "0.3.0"
+local VERSION = "0.4.0"
 local DEFAULT_MAPPING = [[
 # One per line: executable=Game name
 # Overwatch.exe=Overwatch
@@ -27,6 +28,13 @@ local attached_name = nil -- name of the Game Capture source we watch
 local attached_weak = nil -- weak ref to the source whose signals we're connected to
 local saved_format = nil  -- user's FilenameFormatting while ours is applied
 local tick_count = 0
+local obs_ignore_text = "" -- the ignore list typed in these settings
+local file_ignore_text = nil -- Thresher's ignored-apps.txt, or nil when missing
+local shared_dir = nil -- %APPDATA%\Thresher, found at load
+
+-- Sources whose picture means something is being captured. Others (images,
+-- text, colour) always have one.
+local CAPTURE_IDS = { game_capture = true, window_capture = true, monitor_capture = true, dshow_input = true }
 
 local function log(fmt, ...)
 	obs.blog(obs.LOG_INFO, string.format(fmt, ...))
@@ -34,6 +42,158 @@ end
 
 local function warn(fmt, ...)
 	obs.blog(obs.LOG_WARNING, string.format(fmt, ...))
+end
+
+---------------------------------------------------------------------------
+-- Files shared with the Thresher app (%APPDATA%\Thresher)
+---------------------------------------------------------------------------
+
+local function thresher_dir()
+	-- UTF-8 even when the user name isn't ASCII, unlike os.getenv.
+	local ok, dir = pcall(function() return obs.os_get_config_path_ptr("Thresher") end)
+	if ok and type(dir) == "string" and dir ~= "" then return dir end
+	local appdata = os.getenv("APPDATA")
+	return appdata and (appdata .. "\\Thresher") or nil
+end
+
+local function read_file(path)
+	if obs.os_quick_read_utf8_file then
+		return obs.os_quick_read_utf8_file(path)
+	end
+	local f = io.open(path, "rb")
+	if not f then return nil end
+	local text = f:read("*a")
+	f:close()
+	return text
+end
+
+local function write_file(path, text)
+	if obs.os_quick_write_utf8_file then
+		return obs.os_quick_write_utf8_file(path, text, #text, false)
+	end
+	local f = io.open(path, "wb")
+	if not f then return false end
+	f:write(text)
+	f:close()
+	return true
+end
+
+-- Tells Thresher which apps this script's own settings ignore. Only written
+-- when Thresher is installed, so script-only users get no new folder.
+local function write_status()
+	local dir = shared_dir
+	if not dir or not (obs.os_file_exists and obs.os_file_exists(dir)) then return end
+	local text = core.status_json(VERSION, core.split_list(obs_ignore_text))
+	if not write_file(dir .. "/obs-script-status.json", text) then
+		warn("couldn't write %s/obs-script-status.json", dir)
+	end
+end
+
+---------------------------------------------------------------------------
+-- Windows notification and sound, through LuaJIT's ffi. Everything is
+-- optional: without ffi the warning only goes to the script log.
+---------------------------------------------------------------------------
+
+local win = nil -- table of helpers, or false when ffi isn't usable
+local tray = nil -- { hwnd } while our notification icon exists
+
+local NIM_ADD, NIM_MODIFY, NIM_DELETE = 0, 1, 2
+local NIF_ICON, NIF_TIP, NIF_INFO = 0x2, 0x4, 0x10
+local NIIF_WARNING = 0x2
+local NIIF_NOSOUND = 0x10 -- our own sound plays instead, even when Windows holds the notification back
+local IDI_WARNING = 32515
+local MB_ICONWARNING = 0x30
+local TRAY_ID = 0x5448
+local TRAY_SECONDS = 30
+
+local function load_win()
+	if win ~= nil then return win end
+	win = false
+	local ok, ffi = pcall(require, "ffi")
+	if not ok or ffi.os ~= "Windows" then return win end
+	ok = pcall(ffi.cdef, [[
+		typedef struct {
+			uint32_t Data1; uint16_t Data2; uint16_t Data3; uint8_t Data4[8];
+		} thresher_guid;
+		typedef struct {
+			uint32_t cbSize; void *hWnd; uint32_t uID; uint32_t uFlags;
+			uint32_t uCallbackMessage; void *hIcon; uint16_t szTip[128];
+			uint32_t dwState; uint32_t dwStateMask; uint16_t szInfo[256];
+			uint32_t uVersion; uint16_t szInfoTitle[64]; uint32_t dwInfoFlags;
+			thresher_guid guidItem; void *hBalloonIcon;
+		} thresher_notifyicondata;
+		int Shell_NotifyIconW(uint32_t message, thresher_notifyicondata *data);
+		int MessageBeep(uint32_t type);
+		void *LoadIconW(void *instance, uintptr_t name);
+		void *CreateWindowExW(uint32_t ex_style, const uint16_t *cls, const uint16_t *name,
+			uint32_t style, int x, int y, int w, int h, void *parent, void *menu, void *instance, void *param);
+		int DestroyWindow(void *hwnd);
+		int MultiByteToWideChar(uint32_t codepage, uint32_t flags, const char *s, int n, uint16_t *out, int out_n);
+	]])
+	if not ok then return win end
+	local ok_shell, shell32 = pcall(ffi.load, "shell32")
+	if not ok_shell then return win end
+	win = { ffi = ffi, C = ffi.C, shell32 = shell32 }
+	return win
+end
+
+-- Copies UTF-8 text into a fixed WCHAR array, cut to fit.
+local function wcopy(w, dst, size, text)
+	local n = #text + 1
+	local buf = w.ffi.new("uint16_t[?]", n)
+	local len = w.C.MultiByteToWideChar(65001, 0, text, -1, buf, n)
+	if len <= 0 then return end
+	len = math.min(len - 1, size - 1)
+	w.ffi.copy(dst, buf, len * 2)
+	dst[len] = 0
+end
+
+local function tray_data(w)
+	local d = w.ffi.new("thresher_notifyicondata")
+	d.cbSize = w.ffi.sizeof(d)
+	d.hWnd = tray.hwnd
+	d.uID = TRAY_ID
+	return d
+end
+
+local function remove_tray()
+	obs.timer_remove(remove_tray)
+	if not tray or not win then return end
+	pcall(function()
+		win.shell32.Shell_NotifyIconW(NIM_DELETE, tray_data(win))
+		win.C.DestroyWindow(tray.hwnd)
+	end)
+	tray = nil
+end
+
+-- Plays the warning sound and shows a Windows notification.
+local function notify(title, text)
+	local w = load_win()
+	if not w then return end
+	local ok, err = pcall(function()
+		w.C.MessageBeep(MB_ICONWARNING)
+		local message = NIM_MODIFY
+		if not tray then
+			-- A message-only window of our own owns the icon, so nothing of OBS's is touched.
+			local static = w.ffi.new("uint16_t[7]", { 83, 84, 65, 84, 73, 67, 0 }) -- "STATIC"
+			local hwnd = w.C.CreateWindowExW(0, static, nil, 0, 0, 0, 0, 0,
+				w.ffi.cast("void *", -3), nil, nil, nil)
+			if hwnd == nil then error("CreateWindowExW failed") end
+			tray = { hwnd = hwnd }
+			message = NIM_ADD
+		end
+		local d = tray_data(w)
+		d.uFlags = NIF_ICON + NIF_TIP + NIF_INFO
+		d.hIcon = w.C.LoadIconW(nil, IDI_WARNING)
+		d.dwInfoFlags = NIIF_WARNING + NIIF_NOSOUND
+		wcopy(w, d.szTip, 128, "Thresher")
+		wcopy(w, d.szInfoTitle, 64, title)
+		wcopy(w, d.szInfo, 256, text)
+		if w.shell32.Shell_NotifyIconW(message, d) == 0 then error("Shell_NotifyIconW failed") end
+		obs.timer_remove(remove_tray)
+		obs.timer_add(remove_tray, TRAY_SECONDS * 1000)
+	end)
+	if not ok then warn("notification failed: %s", tostring(err)) end
 end
 
 ---------------------------------------------------------------------------
@@ -96,6 +256,11 @@ local function run(actions)
 			obs.obs_frontend_recording_stop()
 		elseif a.type == "sidecar" then
 			write_sidecar(a.data)
+		elseif a.type == "warn" then
+			warn("recording '%s' but no capture source has a picture", a.game)
+			notify("Thresher: nothing is being captured",
+				"OBS is recording '" .. a.game .. "', but no capture source has a picture. "
+				.. "The recording continues; stop it if you didn't mean to start it.")
 		end
 	end
 end
@@ -110,7 +275,7 @@ local function reconcile()
 	if not changed then return end
 	local now = os.time()
 	if e then
-		local actions, why = machine:on_hook(e.exe, e.title, now)
+		local actions, why = machine:on_hook(e.exe, e.title, now, via)
 		log("hooked %s (%s) via %s '%s' -> %s", e.exe, e.title,
 			via == "game" and "Game Capture" or "Window Capture", e.key, why)
 		run(actions)
@@ -161,6 +326,25 @@ local function poll_windows()
 		end
 	end
 	tracker:set_windows(seen)
+end
+
+-- Whether any capture source on the program output has a picture. A hooked
+-- game counts even while its scene is dark.
+local function has_picture()
+	local found = false
+	local sources = obs.obs_enum_sources()
+	if sources then
+		for _, s in ipairs(sources) do
+			if CAPTURE_IDS[obs.obs_source_get_unversioned_id(s)]
+				and obs.obs_source_active(s)
+				and obs.obs_source_get_width(s) > 0 then
+				found = true
+				break
+			end
+		end
+		obs.source_list_release(sources)
+	end
+	return found
 end
 
 local function detach()
@@ -281,12 +465,35 @@ local function on_event(event)
 	end
 end
 
+-- Rebuilds the ignore set from both lists. An auto recording of an app that
+-- is now ignored stops.
+local function apply_ignore()
+	run(machine:configure({ ignore = core.ignore_set(obs_ignore_text, file_ignore_text) }, os.time()))
+	-- Re-evaluate on the next tick.
+	tracker:reset_applied()
+end
+
+-- Picks up changes Thresher made to its list. A missing file counts as empty.
+local function check_ignore_file()
+	local text = shared_dir and read_file(shared_dir .. "/ignored-apps.txt") or nil
+	if text ~= file_ignore_text then
+		file_ignore_text = text
+		log("Thresher's ignore list %s", text and "changed" or "is missing")
+		apply_ignore()
+	end
+end
+
 local function tick()
 	poll_windows()
 	reconcile()
-	run(machine:on_tick(os.time()))
+	local now = os.time()
+	run(machine:on_tick(now))
+	run(machine:on_picture(has_picture(), now))
 	tick_count = tick_count + 1
-	if tick_count % 5 == 0 then attach() end
+	if tick_count % 5 == 0 then
+		attach()
+		check_ignore_file()
+	end
 end
 
 ---------------------------------------------------------------------------
@@ -297,10 +504,10 @@ local function read_settings(settings)
 	source_name = obs.obs_data_get_string(settings, "source")
 	subfolders = obs.obs_data_get_bool(settings, "subfolders")
 	watch_windows = obs.obs_data_get_bool(settings, "watch_windows")
+	obs_ignore_text = obs.obs_data_get_string(settings, "ignore")
 	local opts = {
 		enabled = obs.obs_data_get_bool(settings, "enabled"),
 		grace = obs.obs_data_get_int(settings, "grace"),
-		ignore = core.parse_list(obs.obs_data_get_string(settings, "ignore")),
 		mapping = core.parse_mapping(obs.obs_data_get_string(settings, "mapping")),
 	}
 	if machine then
@@ -308,8 +515,8 @@ local function read_settings(settings)
 	else
 		machine = core.new_machine(opts)
 	end
-	-- Re-evaluate on the next tick (the ignore list may have changed).
-	tracker:reset_applied()
+	apply_ignore()
+	write_status()
 end
 
 local function fill_source_list(list)
@@ -332,7 +539,8 @@ function script_description()
 Records automatically while a game is hooked by Game Capture and names each
 file after the game. Window Capture sources shown in a scene count too, for
 games Game Capture can't hook (anti-cheat). Manual recordings still work (named after the hooked
-game, or "Desktop").]]
+game, or "Desktop").<br>
+Apps ignored in Thresher's Settings are skipped too, as well as the ones listed here.]]
 end
 
 function script_properties()
@@ -370,6 +578,8 @@ end
 
 function script_load(settings)
 	settings_ref = settings
+	shared_dir = thresher_dir()
+	file_ignore_text = shared_dir and read_file(shared_dir .. "/ignored-apps.txt") or nil
 	read_settings(settings)
 	obs.obs_frontend_add_event_callback(on_event)
 	obs.timer_add(tick, 1000)
@@ -383,6 +593,7 @@ end
 
 function script_unload()
 	obs.timer_remove(tick)
+	remove_tray()
 	restore_format()
 	detach()
 end
